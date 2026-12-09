@@ -1,4 +1,7 @@
-import { describe, expect, it, vi, type Mock } from "vitest";
+import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { GitHubApiError, GitHubReviewClient } from "../src/github.js";
 import type { GitHubReviewClientOptions } from "../src/github.js";
 
@@ -26,6 +29,7 @@ interface OctokitStub {
   users: { getAuthenticated: Mock };
   pulls: { listReviews: Mock };
   issues: { listComments: Mock };
+  request: Mock;
 }
 
 function makeOctokitStub(login = "bot", reviews: unknown[] = []): OctokitStub {
@@ -33,6 +37,7 @@ function makeOctokitStub(login = "bot", reviews: unknown[] = []): OctokitStub {
     users: { getAuthenticated: vi.fn().mockResolvedValue({ data: { login } }) },
     pulls: { listReviews: vi.fn().mockResolvedValue({ data: reviews }) },
     issues: { listComments: vi.fn().mockResolvedValue({ data: [] }) },
+    request: vi.fn(),
   };
 }
 
@@ -600,7 +605,12 @@ describe("PR scoping", () => {
   const otherRepo = { owner: "evil", repo: "hello", pullNumber: 1 };
 
   it("refuses out-of-scope input on every PR-targeting method", async () => {
-    const { client, gql } = makeClient({ ...scoped, allowSubmit: ["comment"], submitBody: "P" });
+    const { client, gql, octokit } = makeClient({
+      ...scoped,
+      allowSubmit: ["comment"],
+      submitBody: "P",
+      imageUploadDir: tmpdir(),
+    });
     for (const input of [otherPr, otherRepo]) {
       await expect(client.getPullRequestReviewContext(input)).rejects.toThrow(/scoped to/);
       await expect(client.listPendingReview(input)).rejects.toThrow(/scoped to/);
@@ -617,8 +627,10 @@ describe("PR scoping", () => {
       await expect(client.submitReview({ ...input, action: "comment" })).rejects.toThrow(
         /scoped to/,
       );
+      await expect(client.uploadImage({ ...input, file: "shot.png" })).rejects.toThrow(/scoped to/);
     }
     expect(gql).not.toHaveBeenCalled();
+    expect(octokit.request).not.toHaveBeenCalled();
   });
 
   it("matches owner and repo case-insensitively", async () => {
@@ -700,6 +712,355 @@ describe("resolveReviewThread safety gate", () => {
     const gql = gqlBySubstring({ "node(id: $threadId)": { node: null } });
     const { client } = makeClient({ allowResolve: true }, { gql });
     await expect(client.resolveReviewThread("T_1")).rejects.toThrow(/not found/);
+  });
+});
+
+describe("uploadImage", () => {
+  const PNG_BYTES = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("data")]);
+  const ASSET_URL = "https://github.com/user-attachments/assets/0f1e2d3c";
+  const REPOSITORY = { databaseId: 4242, viewerPermission: "WRITE", pullRequest: { id: "PR" } };
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "review-guard-upload-"));
+    await writeFile(path.join(dir, "login error.png"), PNG_BYTES);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function uploadSetup(repository: Record<string, unknown> = REPOSITORY) {
+    const gql = gqlBySubstring({ viewerPermission: { repository } });
+    const octokit = makeOctokitStub();
+    octokit.request.mockResolvedValue({ status: 201, data: { url: ASSET_URL } });
+    return makeClient({ imageUploadDir: dir }, { gql, octokit });
+  }
+
+  const upload = (client: GitHubReviewClient, extra: { alt?: string } = {}) =>
+    client.uploadImage({ ...PR, file: "login error.png", ...extra });
+
+  /** An HTTP error response as Octokit reports it. */
+  function responseError(status: number, data: unknown, headers: Record<string, string> = {}) {
+    return Object.assign(new Error("request failed"), { status, response: { data, headers } });
+  }
+
+  /** Lets the test fire the upload deadline instead of waiting for it. */
+  function controlDeadline() {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    return { controller, timeout };
+  }
+
+  /** A request that only settles once its abort signal fires, like a silent endpoint. */
+  function hangUntilAborted(_route: unknown, params?: unknown): Promise<never> {
+    const { signal } = (params as { request: { signal: AbortSignal } }).request;
+    return new Promise((_, reject) =>
+      signal.addEventListener("abort", () => reject(new Error("aborted"))),
+    );
+  }
+
+  it("refuses when uploads are not enabled", async () => {
+    const { client, gql, octokit } = makeClient();
+    await expect(upload(client)).rejects.toThrow(/not allowed/);
+    expect(gql).not.toHaveBeenCalled();
+    expect(octokit.request).not.toHaveBeenCalled();
+  });
+
+  it("refuses a path instead of a file name before any request", async () => {
+    const { client, gql, octokit } = uploadSetup();
+    for (const file of ["../elsewhere.png", "/etc/hostname", "sub/login error.png"]) {
+      await expect(client.uploadImage({ ...PR, file })).rejects.toThrow(/is not a file name/);
+    }
+    expect(gql).not.toHaveBeenCalled();
+    expect(octokit.request).not.toHaveBeenCalled();
+  });
+
+  it("opens the directory once, so a symlink retargeted later has no effect", async () => {
+    const elsewhere = await mkdtemp(path.join(tmpdir(), "review-guard-elsewhere-"));
+    await writeFile(path.join(elsewhere, "private.png"), PNG_BYTES);
+    const link = `${dir}-link`;
+    await symlink(dir, link);
+    try {
+      const { client, octokit } = makeClient({ imageUploadDir: link });
+      expect(client.imageUploadDirectory).toBe(await realpath(dir));
+
+      await rm(link);
+      await symlink(elsewhere, link);
+      await expect(client.uploadImage({ ...PR, file: "private.png" })).rejects.toThrow(
+        "private.png does not exist in the image directory.",
+      );
+      expect(octokit.request).not.toHaveBeenCalled();
+    } finally {
+      await rm(link, { force: true });
+      await rm(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it("posts the raw image to the attachment endpoint of the PR's repository", async () => {
+    const { client, gql, octokit } = uploadSetup();
+    await upload(client);
+
+    expect(gql.mock.calls[0][1]).toMatchObject({ owner: "octo", repo: "hello", number: 1 });
+    expect(octokit.request).toHaveBeenCalledTimes(1);
+    const [route, params] = octokit.request.mock.calls[0] as [string, Record<string, unknown>];
+    expect(route).toBe(
+      "POST https://uploads.github.com/user-attachments/assets{?name,content_type,repository_id}",
+    );
+    expect(params).toMatchObject({
+      name: "login error.png",
+      content_type: "image/png",
+      repository_id: 4242,
+      headers: { "content-type": "application/octet-stream" },
+    });
+    expect(params.data).toEqual(PNG_BYTES);
+  });
+
+  it("returns the asset URL and Markdown with the file name as default alt text", async () => {
+    const { client } = uploadSetup();
+    await expect(upload(client)).resolves.toEqual({
+      url: ASSET_URL,
+      markdown: `![login error](${ASSET_URL})`,
+    });
+  });
+
+  it("uses the given alt text", async () => {
+    const { client } = uploadSetup();
+    const result = await upload(client, { alt: "Broken [x]" });
+    expect(result.markdown).toBe(`![Broken \\[x\\]](${ASSET_URL})`);
+  });
+
+  it.each(["READ", "TRIAGE"])("refuses %s permission before uploading", async (permission) => {
+    const { client, octokit } = uploadSetup({ ...REPOSITORY, viewerPermission: permission });
+    await expect(upload(client)).rejects.toThrow(
+      `Uploading images needs write access to octo/hello (current permission: ${permission}). ` +
+        "Do not retry. Describe the issue in text instead.",
+    );
+    expect(octokit.request).not.toHaveBeenCalled();
+  });
+
+  it("leaves a missing permission to the endpoint", async () => {
+    const { client, octokit } = uploadSetup({ ...REPOSITORY, viewerPermission: null });
+    await upload(client);
+    expect(octokit.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails for an unknown pull request", async () => {
+    const { client, octokit } = uploadSetup({ ...REPOSITORY, pullRequest: null });
+    await expect(upload(client)).rejects.toThrow(/not found/);
+    expect(octokit.request).not.toHaveBeenCalled();
+  });
+
+  describe("rate limit", () => {
+    /** Freezes the limiter's clock, so all calls fall into the same minute. */
+    const freezeClock = (now = 1_000_000) => vi.spyOn(performance, "now").mockReturnValue(now);
+
+    it("refuses the 6th upload within a minute without any request", async () => {
+      freezeClock();
+      const { client, gql, octokit } = uploadSetup();
+      for (let i = 0; i < 5; i++) await upload(client);
+
+      await expect(upload(client)).rejects.toThrow(
+        "Image upload limit reached (5 per minute). The next upload is possible in 60 seconds. " +
+          "Describe issues in text until then.",
+      );
+      expect(gql).toHaveBeenCalledTimes(5);
+      expect(octokit.request).toHaveBeenCalledTimes(5);
+    });
+
+    it("refuses the 21st upload within an hour", async () => {
+      const clock = freezeClock(0);
+      const { client } = uploadSetup();
+      for (const minute of [0, 1, 2, 3]) {
+        clock.mockReturnValue(minute * 60_000);
+        for (let i = 0; i < 5; i++) await upload(client);
+      }
+      clock.mockReturnValue(4 * 60_000);
+      await expect(upload(client)).rejects.toThrow(
+        "Image upload limit reached (20 per hour). The next upload is possible in 56 minutes.",
+      );
+    });
+
+    it("does not count calls refused before contacting GitHub", async () => {
+      freezeClock();
+      const { client, octokit } = uploadSetup();
+      for (let i = 0; i < 20; i++) {
+        await expect(client.uploadImage({ ...PR, file: "missing.png" })).rejects.toThrow(
+          /does not exist/,
+        );
+      }
+      await expect(upload(client)).resolves.toMatchObject({ url: ASSET_URL });
+      expect(octokit.request).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts failed uploads, so retry loops are held back too", async () => {
+      freezeClock();
+      const { client, octokit } = uploadSetup();
+      octokit.request.mockRejectedValue(responseError(502, "Bad gateway"));
+      for (let i = 0; i < 5; i++) {
+        await expect(upload(client)).rejects.toThrow(/failed to process/);
+      }
+      await expect(upload(client)).rejects.toThrow(/limit reached/);
+      expect(octokit.request).toHaveBeenCalledTimes(5);
+    });
+  });
+
+  describe("when the endpoint misbehaves", () => {
+    it("gives both requests one 30 second deadline", async () => {
+      const { timeout } = controlDeadline();
+      const { client, gql, octokit } = uploadSetup();
+      await upload(client);
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(30_000);
+      const signal = (gql.mock.calls[0][1] as { request: { signal: AbortSignal } }).request.signal;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(octokit.request.mock.calls[0][1]).toMatchObject({ request: { signal } });
+    });
+
+    it("gives up on an upload that never answers", async () => {
+      const { controller } = controlDeadline();
+      const { client, octokit } = uploadSetup();
+      octokit.request.mockImplementation(hangUntilAborted);
+      const pending = upload(client);
+      await vi.waitFor(() => expect(octokit.request).toHaveBeenCalled());
+      controller.abort();
+      await expect(pending).rejects.toThrow(
+        /did not answer the image upload within 30 seconds\. .* Do not retry/,
+      );
+    });
+
+    const writeLargeImage = () =>
+      writeFile(
+        path.join(dir, "large.png"),
+        Buffer.concat([PNG_BYTES, Buffer.alloc(2.5 * 1024 * 1024 - PNG_BYTES.length)]),
+      );
+
+    it("suggests one retry with a small image when a large upload never answers", async () => {
+      const { controller } = controlDeadline();
+      const { client, octokit } = uploadSetup();
+      await writeLargeImage();
+      octokit.request.mockImplementation(hangUntilAborted);
+      const pending = client.uploadImage({ ...PR, file: "large.png" });
+      await vi.waitFor(() => expect(octokit.request).toHaveBeenCalled());
+      controller.abort();
+      await expect(pending).rejects.toThrow(
+        "GitHub did not answer the upload of the 2.5 MB image within 30 seconds. " +
+          "The connection may be too slow for its size, or the undocumented upload endpoint " +
+          "may be unavailable. Retry once with an image under 1 MB, or describe the issue in text instead.",
+      );
+    });
+
+    // No image data was sent, so its size cannot be the reason.
+    it("gives up on a repository lookup that never answers, whatever the image size", async () => {
+      const { controller } = controlDeadline();
+      const gql: GqlMock = vi.fn(hangUntilAborted);
+      const octokit = makeOctokitStub();
+      const { client } = makeClient({ imageUploadDir: dir }, { gql, octokit });
+      await writeLargeImage();
+      const pending = client.uploadImage({ ...PR, file: "large.png" });
+      await vi.waitFor(() => expect(gql).toHaveBeenCalled());
+      controller.abort();
+      await expect(pending).rejects.toThrow(
+        /did not answer the image upload within 30 seconds\. .* Do not retry/,
+      );
+      expect(octokit.request).not.toHaveBeenCalled();
+    });
+
+    it("gives up on a response body that never ends", async () => {
+      const { controller } = controlDeadline();
+      const { client, octokit } = uploadSetup();
+      // Octokit swallows the abort while reading the body and returns what it has.
+      octokit.request.mockImplementation(() => {
+        controller.abort();
+        return Promise.resolve({ status: 201, data: "" });
+      });
+      await expect(upload(client)).rejects.toThrow(/did not answer the image upload/);
+    });
+
+    it("explains an unreachable endpoint", async () => {
+      const { client, octokit } = uploadSetup();
+      // Octokit reports network failures as status 500 without a response.
+      octokit.request.mockRejectedValue(
+        Object.assign(new Error("getaddrinfo ENOTFOUND uploads.github.com"), { status: 500 }),
+      );
+      await expect(upload(client)).rejects.toThrow(
+        "Could not reach GitHub's image upload endpoint (getaddrinfo ENOTFOUND uploads.github.com). Do not retry.",
+      );
+    });
+
+    it.each([
+      [
+        404,
+        { message: "Not Found" },
+        {},
+        /Either the token may not upload .* no longer exists\. .*Pull requests: write\. .*Do not retry/,
+      ],
+      [
+        403,
+        { message: "Resource not accessible by personal access token" },
+        {},
+        /^GitHub refused the image upload \(403: Resource not accessible by personal access token\)\. The token may not upload\. Uploads need write access to the repository, and a fine-grained token also needs Pull requests: write\. .*Do not retry/,
+      ],
+      [410, "<html>gone</html>", {}, /refused the image upload \(410\)\. .*may have changed/],
+      [
+        422,
+        { message: "Bad content type" },
+        {},
+        /^GitHub rejected the image \(422: Bad content type\)\. Do not retry\. Describe the issue in text instead\.$/,
+      ],
+      [422, "", {}, /^GitHub rejected the image \(422\)\. Do not retry\./],
+      [
+        429,
+        { message: "slow down" },
+        { "retry-after": "30" },
+        /rate limited\. Retry after 30 seconds, or describe/,
+      ],
+      [
+        502,
+        "<html><body>Bad gateway</body></html>",
+        {},
+        /^GitHub failed to process the image upload \(502\)\. Retry later/,
+      ],
+    ])("explains a %i response", async (status, data, headers, expected) => {
+      const { client, octokit } = uploadSetup();
+      octokit.request.mockRejectedValue(responseError(status, data, headers));
+      const error = (await upload(client).catch((e: unknown) => e)) as GitHubApiError;
+      expect(error).toBeInstanceOf(GitHubApiError);
+      expect(error.message).toMatch(expected);
+      expect(error.message).not.toContain("<html>");
+      expect(error.status).toBe(status);
+    });
+
+    it("shortens a long error message from GitHub", async () => {
+      const { client, octokit } = uploadSetup();
+      octokit.request.mockRejectedValue(responseError(400, { message: "x".repeat(5000) }));
+      const error = (await upload(client).catch((e: unknown) => e)) as GitHubApiError;
+      expect(error.message.length).toBeLessThan(400);
+    });
+
+    it.each([
+      ["no body", ""],
+      ["an HTML page", "<html>Sign in</html>"],
+      ["JSON without url", { href: ASSET_URL }],
+      ["a relative URL", { url: "/user-attachments/assets/1" }],
+      ["a plain http URL", { url: "http://github.com/user-attachments/assets/1" }],
+      ["a foreign host", { url: "https://github.com.evil.test/assets/1" }],
+      ["a script URL", { url: "javascript:alert(1)" }],
+      ["a bare host", { url: "https://github.com/" }],
+    ])("refuses a success response with %s", async (_name, data) => {
+      const { client, octokit } = uploadSetup();
+      octokit.request.mockResolvedValue({ status: 201, data });
+      await expect(upload(client)).rejects.toThrow(
+        /answered without an asset URL \(status 201\)\. .*may have changed\. Do not retry/,
+      );
+    });
+
+    it("accepts an asset URL on a githubusercontent.com host", async () => {
+      const { client, octokit } = uploadSetup();
+      const url = "https://private-user-images.githubusercontent.com/1/2.png";
+      octokit.request.mockResolvedValue({ status: 201, data: { url } });
+      await expect(upload(client)).resolves.toMatchObject({ url });
+    });
   });
 });
 

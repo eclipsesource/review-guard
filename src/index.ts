@@ -84,6 +84,7 @@ const client = new GitHubReviewClient(GITHUB_TOKEN, {
   allowSubmit: options.allowSubmit,
   submitBody,
   allowResolve: options.allowResolve,
+  imageUploadDir: options.imageUploadDir,
   scope: options.scope,
 });
 

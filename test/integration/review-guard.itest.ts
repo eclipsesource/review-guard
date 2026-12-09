@@ -9,6 +9,9 @@
  * survives submission, and that reaction and resolution data comes back in
  * the expected shape.
  *
+ * The image upload steps leave the uploaded test image on GitHub, since
+ * uploads cannot be deleted.
+ *
  * Setup (see CONTRIBUTING.md): a private throwaway repository and two GitHub
  * accounts with write access to it. The reviewer account is the one under
  * test. The author account creates the pull request, plants a foreign review
@@ -25,6 +28,10 @@
  * to keep the pull request and branch for inspection.
  */
 
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -40,6 +47,7 @@ import type {
   PullRequestReviewContext,
   ReplyToReviewThreadsResult,
   ReviewComment,
+  UploadedImage,
 } from "../../src/github.js";
 
 // ---------------------------------------------------------------------------
@@ -103,6 +111,8 @@ const AUTHOR_REPLY_BODY = `Author reply to the finding ${RUN_ID}`;
 const OWN_REPLY_BODY = `Reply on the reviewer's own thread ${RUN_ID}`;
 const UPDATED_OWN_REPLY_BODY = `Updated reply on the reviewer's own thread ${RUN_ID}`;
 const FOREIGN_REPLY_BODY = `Reply on the foreign thread ${RUN_ID}`;
+const IMAGE_COMMENT_BODY = `Draft comment with a screenshot ${RUN_ID}`;
+const IMAGE_ALT = `Integration test screenshot ${RUN_ID}`;
 
 const FILE_CONTENT = [
   "# ReviewGuard integration test fixture",
@@ -121,6 +131,30 @@ const BASE_TOOLS = [
   "modify_review_comment",
   "reply_to_review_threads",
 ];
+
+/** A solid color PNG, so a kept test PR shows a visible image. */
+function solidPng(width: number, height: number, rgb: [number, number, number]): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.writeUInt8(8, 8); // bit depth
+  header.writeUInt8(2, 9); // truecolor
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array(width).fill(rgb).flat())]);
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(Array<Buffer>(height).fill(row)))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 /** Polls a check until it stops throwing, for GitHub read-after-write lag. */
 async function eventually<T>(description: string, check: () => Promise<T>): Promise<T> {
@@ -199,6 +233,8 @@ let headSha: string;
 let pendingTools: Client;
 let submitTools: Client;
 let scopedTools: Client;
+let imageTools: Client;
+let imageDir: string;
 
 let draftComments: ReviewComment[];
 let findingCommentId: number;
@@ -368,9 +404,27 @@ beforeAll(async () => {
   scopedTools = await connectServer(config.reviewerToken, {
     scope: { owner, repo, pullNumber },
   });
+
+  // The upload directory holds the test image, and a symlink next to it that
+  // points at an image outside of it.
+  imageDir = await mkdtemp(path.join(tmpdir(), "review-guard-itest-images-"));
+  await writeFile(path.join(imageDir, "screenshot.png"), solidPng(64, 32, [220, 40, 40]));
+  await writeFile(
+    path.join(tmpdir(), `review-guard-itest-${RUN_ID}.png`),
+    solidPng(8, 8, [0, 0, 0]),
+  );
+  await symlink(
+    path.join(tmpdir(), `review-guard-itest-${RUN_ID}.png`),
+    path.join(imageDir, "escape.png"),
+  );
+  imageTools = await connectServer(config.reviewerToken, { imageUploadDir: imageDir });
 });
 
 afterAll(async () => {
+  if (imageDir) {
+    await rm(imageDir, { recursive: true, force: true });
+    await rm(path.join(tmpdir(), `review-guard-itest-${RUN_ID}.png`), { force: true });
+  }
   if (!config || !branch) return;
   if (process.env.REVIEW_GUARD_TEST_KEEP) {
     console.log(`Keeping PR #${pullNumber} and branch ${branch} for inspection.`);
@@ -411,6 +465,9 @@ describe("ReviewGuard against a real repository", () => {
     const submit = submitList.find((tool) => tool.name === "submit");
     const action = (submit!.inputSchema.properties as Record<string, { enum?: string[] }>).action;
     expect(action.enum).toEqual(["comment"]);
+
+    const imageNames = (await imageTools.listTools()).tools.map((tool) => tool.name).sort();
+    expect(imageNames).toEqual([...BASE_TOOLS, "upload_image"].sort());
   });
 
   it("get_pr_review_context returns the fresh pull request", async () => {
@@ -788,5 +845,50 @@ describe("ReviewGuard against a real repository", () => {
       {},
     );
     expect(context.pullRequest.number).toBe(pullNumber);
+  });
+
+  it("upload_image refuses a symlink in its directory", async () => {
+    const message = await callToolExpectError(imageTools, "upload_image", {
+      ...target(),
+      file: "escape.png",
+    });
+    expect(message).toMatch(/escape\.png is a symlink/);
+  });
+
+  it("upload_image uploads a screenshot that a submitted comment shows", async () => {
+    const image = await callTool<UploadedImage>(imageTools, "upload_image", {
+      ...target(),
+      file: "screenshot.png",
+      alt: IMAGE_ALT,
+    });
+    expect(image.url).toMatch(/^https:\/\/github\.com\/user-attachments\/assets\/[\w-]+$/);
+    expect(image.markdown).toBe(`![${IMAGE_ALT}](${image.url})`);
+
+    // The upload alone creates no review, the image only appears where the
+    // returned Markdown is put.
+    expect(
+      await callTool<PendingReview | null>(imageTools, "list_pending_review", target()),
+    ).toBeNull();
+
+    const body = `${IMAGE_COMMENT_BODY}\n\n${image.markdown}`;
+    const draft = await callTool<AddReviewCommentsResult>(imageTools, "add_review_comments", {
+      ...target(),
+      comments: [{ path: filePath, body, line: 5 }],
+    });
+    expect(draft.review.state).toBe("PENDING");
+    expect(draft.addedComments[0].body).toBe(body);
+
+    await callTool(submitTools, "submit", { ...target(), action: "comment" });
+
+    await eventually("the comment to render the image for the author account", async () => {
+      const { data } = await authorOctokit.rest.pulls.listReviewComments({
+        ...target(),
+        mediaType: { format: "full" },
+      });
+      const comment = data.find((entry) => entry.body?.startsWith(IMAGE_COMMENT_BODY));
+      expect(comment).toBeDefined();
+      expect(comment!.body).toContain(image.url);
+      expect(comment!.body_html).toMatch(/<img [^>]*alt="Integration test screenshot/);
+    });
   });
 });

@@ -1,4 +1,6 @@
+import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -88,6 +90,23 @@ describe("tool registration", () => {
     const tools = await toolMap(mcpClient);
     expect(tools.has("resolve_review_thread")).toBe(true);
   });
+
+  it("registers upload_image only with an image upload directory", async () => {
+    const { mcpClient } = await connect({ imageUploadDir: tmpdir() });
+    const tools = await toolMap(mcpClient);
+    const upload = tools.get("upload_image");
+    expect(upload).toBeDefined();
+    expect(upload!.description).toMatch(/^Experimental\./);
+    expect(upload!.description).toContain(
+      `image directory (${realpathSync.native(tmpdir())} on the server, possibly mounted elsewhere`,
+    );
+    expect(upload!.description).toContain("undocumented");
+    expect(upload!.description).toContain("limited to 5 per minute and 20 per hour");
+    expect(upload!.inputSchema.required).toEqual(
+      expect.arrayContaining(["owner", "repo", "pull_number", "file"]),
+    );
+    expect(upload!.inputSchema.required).not.toContain("alt");
+  });
 });
 
 describe("tool dispatch", () => {
@@ -145,6 +164,25 @@ describe("tool dispatch", () => {
         { threadId: "T_2", body: "second" },
       ],
     });
+  });
+
+  it("maps upload_image arguments onto the client input", async () => {
+    const { mcpClient, reviewClient } = await connect({ imageUploadDir: tmpdir() });
+    const uploaded = { url: "https://github.com/user-attachments/assets/1", markdown: "![a](u)" };
+    const spy = vi.spyOn(reviewClient, "uploadImage").mockResolvedValue(uploaded);
+    const result = await mcpClient.callTool({
+      name: "upload_image",
+      arguments: { owner: "octo", repo: "hello", pull_number: 1, file: "a.png", alt: "A" },
+    });
+    expect(spy).toHaveBeenCalledWith({
+      owner: "octo",
+      repo: "hello",
+      pullNumber: 1,
+      file: "a.png",
+      alt: "A",
+    });
+    const [content] = result.content as [{ type: string; text: string }];
+    expect(JSON.parse(content.text)).toEqual(uploaded);
   });
 
   it("passes the scoped PR to the client when arguments are omitted", async () => {

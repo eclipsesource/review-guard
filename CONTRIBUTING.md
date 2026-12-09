@@ -71,10 +71,11 @@ npm run test:integration
 The suite creates a branch and a pull request (authored by the second
 account), walks the full tool surface (pending review lifecycle, submit with
 the fixed disclaimer, own-thread resolution, the foreign-thread refusal,
-thread replies, reaction visibility, PR scoping), and then closes the pull request and
+thread replies, reaction visibility, PR scoping, image upload), and then closes the pull request and
 deletes the branch. Set `REVIEW_GUARD_TEST_KEEP=1` to keep both for
 inspection. Leftovers from crashed runs are cleaned up at the start of the
-next run.
+next run. Each run also leaves one small test image on GitHub, since uploads
+cannot be deleted.
 
 ## Pull requests
 
