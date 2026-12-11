@@ -1,7 +1,15 @@
 import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { GitHubReviewClient, GitHubApiError, PullRequestInput, SubmitAction } from "./github.js";
+import {
+  GitHubReviewClient,
+  GitHubApiError,
+  IMAGE_UPLOAD_LIMITS,
+  PullRequestInput,
+  SubmitAction,
+} from "./github.js";
+import { formatImageSize, IMAGE_EXTENSIONS, MAX_IMAGE_BYTES } from "./images.js";
+import { formatRateLimit } from "./rate-limit.js";
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
@@ -317,6 +325,49 @@ export function createMcpServer(client: GitHubReviewClient): McpServer {
       async (args) => {
         try {
           const result = await client.resolveReviewThread(args.thread_id);
+          return toolSuccess(result);
+        } catch (error) {
+          const msg = error instanceof GitHubApiError ? error.message : String(error);
+          return toolError(msg);
+        }
+      },
+    );
+  }
+
+  // -- upload_image (opt-in, experimental) -----------------------------------
+  // Only registered when the client has an image upload directory.
+  const imageDir = client.imageUploadDirectory;
+  if (imageDir) {
+    server.tool(
+      "upload_image",
+      "Experimental. Upload a local image, e.g. a screenshot of a UI issue, and get Markdown that embeds it. " +
+        "Put `markdown` into a comment, reply or summary body. " +
+        `Takes the file name of a ${IMAGE_EXTENSIONS.join(", ")} file of at most ${formatImageSize(MAX_IMAGE_BYTES)} directly in the image directory (${imageDir} on the server, possibly mounted elsewhere in your environment). ` +
+        "Paths, subdirectories, symlinks and hard linked files are refused. " +
+        `Uploads are limited to ${IMAGE_UPLOAD_LIMITS.map(formatRateLimit).join(" and ")}, so pick the images that matter. ` +
+        "The upload is immediate and permanent, even while the review is pending. " +
+        "Anyone with the URL and read access to the repository can view it. " +
+        "Uses GitHub's undocumented attachment endpoint, so it may break without notice. If it fails, describe the issue in text instead." +
+        scopeNote,
+      {
+        ...prFields,
+        file: z
+          .string()
+          .min(1)
+          .describe("File name of the image in the image directory, e.g. `login-error.png`"),
+        alt: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Alt text describing the image (default: file name without extension)"),
+      },
+      async (args) => {
+        try {
+          const result = await client.uploadImage({
+            ...target(args),
+            file: args.file,
+            alt: args.alt,
+          });
           return toolSuccess(result);
         } catch (error) {
           const msg = error instanceof GitHubApiError ? error.message : String(error);

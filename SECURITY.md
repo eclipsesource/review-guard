@@ -3,7 +3,10 @@
 ReviewGuard MCP is a safety boundary between AI agents and a GitHub token.
 Reports about anything that lets an agent bypass a gate are especially valuable:
 submitting without `--allow-submit`, removing the fixed disclaimer, escaping the
-`--repo`/`--pr` scope, or resolving other users' threads.
+`--repo`/`--pr` scope, resolving other users' threads, or uploading files from
+outside the `--allow-image-upload` directory. Outside Linux or without `/proc`,
+races by an agent that can replace that directory itself are a known
+limitation, see the README's security considerations.
 
 ## Supported versions
 

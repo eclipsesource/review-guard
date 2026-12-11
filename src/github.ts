@@ -37,6 +37,19 @@
  *    tells the agent to stop and alert the human, because many MCP clients do
  *    not show tool errors to the user on their own.
  *
+ * 8. Image upload is opt-in and confined. `uploadImage` runs only when the
+ *    client was constructed with an `imageUploadDir`, and reads only image
+ *    files named by their bare file name in that directory, never following
+ *    a symlink or reading a hard linked file (see `images.ts`). The
+ *    directory is opened once on construction, and on Linux with /proc files
+ *    are looked up through that descriptor, so replacing the directory later
+ *    is not followed. Elsewhere an agent that can replace it can still race the
+ *    checks, a documented limitation. The gate, the scope and the file
+ *    checks all pass before any request, and uploads are rate limited per
+ *    process (`IMAGE_UPLOAD_LIMITS`). The upload uses GitHub's undocumented
+ *    attachment endpoint, the one behind drag and drop in the web UI and
+ *    `gh --attach`, and `postImageAsset` is the only place that calls it.
+ *
  * Auditable: grep this file for `submitPullRequestReview`, `dismiss`, `APPROVE`,
  * `REQUEST_CHANGES`. The mutation appears only inside `submitReview` and the
  * events only in the `SUBMIT_EVENT` map it uses (and this comment block).
@@ -44,6 +57,16 @@
 
 import { Octokit } from "@octokit/rest";
 import { graphql } from "@octokit/graphql";
+import {
+  defaultImageAlt,
+  formatImageSize,
+  imageMarkdown,
+  openImageDirectory,
+  readImageFile,
+  type ImageDirectory,
+  type ImageFile,
+} from "./images.js";
+import { formatRateLimit, formatWait, RateLimiter, type RateLimit } from "./rate-limit.js";
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -167,6 +190,20 @@ export interface SubmitReviewInput extends PullRequestInput {
   additionalBody?: string;
 }
 
+export interface UploadImageInput extends PullRequestInput {
+  /** File name of an image directly in the upload directory. */
+  file: string;
+  /** Alt text. Defaults to the file name without its extension. */
+  alt?: string;
+}
+
+export interface UploadedImage {
+  /** Permanent URL of the uploaded image. */
+  url: string;
+  /** Markdown that embeds the image, ready for a comment body. */
+  markdown: string;
+}
+
 export interface GitHubReviewClientOptions {
   /** Actions the client is allowed to submit. Empty (default) = cannot submit. */
   allowSubmit?: SubmitAction[];
@@ -174,6 +211,11 @@ export interface GitHubReviewClientOptions {
   submitBody?: string;
   /** Allow resolving review threads authored by the authenticated user. */
   allowResolve?: boolean;
+  /**
+   * Allow uploading images, read only from this existing directory. Unset
+   * (default) disables uploads.
+   */
+  imageUploadDir?: string;
   /**
    * Pin the client to a single pull request. When set, every operation is
    * refused unless it targets this owner/repo/PR. Leave unset for an
@@ -187,6 +229,156 @@ const SUBMIT_EVENT: Record<SubmitAction, string> = {
   comment: "COMMENT",
   reject: "REQUEST_CHANGES",
 };
+
+/** GitHub's undocumented attachment upload endpoint. */
+const IMAGE_UPLOAD_URL = "https://uploads.github.com/user-attachments/assets";
+
+/**
+ * Repository permissions the upload endpoint accepts. A READ account gets 404
+ * whatever its token's scopes, and gh refuses the same roles before uploading.
+ */
+const IMAGE_UPLOAD_PERMISSIONS = ["ADMIN", "MAINTAIN", "WRITE"];
+
+/**
+ * Uploads allowed per server process, across all PRs and clients. Generous
+ * for a review, tight for an agent stuck in a loop.
+ */
+export const IMAGE_UPLOAD_LIMITS: readonly RateLimit[] = [
+  { max: 5, windowMs: 60_000 },
+  { max: 20, windowMs: 3_600_000 },
+];
+
+/**
+ * Deadline for all requests of one upload. It stays below the 60 second
+ * default request timeout of MCP clients, so an endpoint that never answers
+ * yields this server's explanation instead of a client side timeout.
+ */
+export const IMAGE_UPLOAD_TIMEOUT_MS = 30_000;
+
+/** Images this large can time out on a slow connection rather than a dead endpoint. */
+const LARGE_IMAGE_BYTES = 1024 * 1024;
+
+const IMAGE_UPLOAD_FALLBACK = "Do not retry. Describe the issue in text instead.";
+
+/** Tokens the upload endpoint accepts, for its refusals. */
+const IMAGE_UPLOAD_TOKENS =
+  "Uploads need write access to the repository, and a fine-grained token also needs " +
+  "Pull requests: write. GitHub App and Actions tokens are refused.";
+
+/** GitHub's own error message, if the response carried one as JSON. */
+function githubErrorDetail(error: any): string {
+  const message = error?.response?.data?.message;
+  if (typeof message !== "string" || message.trim() === "") return "";
+  const line = message.replace(/\s+/g, " ").trim();
+  return `: ${line.length > 200 ? `${line.slice(0, 200)}...` : line}`;
+}
+
+/** `image` is the one being sent, undefined if the deadline passed before that. */
+function imageUploadTimeoutError(image: ImageFile | undefined, cause: unknown): GitHubApiError {
+  const seconds = IMAGE_UPLOAD_TIMEOUT_MS / 1000;
+  const bytes = image?.data.length ?? 0;
+  // A retry with a small image tells a slow connection from a dead endpoint.
+  // Small images get no retry, so this cannot loop.
+  const message =
+    bytes >= LARGE_IMAGE_BYTES
+      ? `GitHub did not answer the upload of the ${formatImageSize(bytes)} image within ${seconds} seconds. ` +
+        "The connection may be too slow for its size, or the undocumented upload endpoint may be " +
+        `unavailable. Retry once with an image under ${formatImageSize(LARGE_IMAGE_BYTES)}, or describe ` +
+        "the issue in text instead."
+      : `GitHub did not answer the image upload within ${seconds} seconds. ` +
+        `The undocumented upload endpoint may be unavailable. ${IMAGE_UPLOAD_FALLBACK}`;
+  return new GitHubApiError(message, undefined, cause);
+}
+
+/**
+ * Maps a failed upload request to a message naming what went wrong. The
+ * endpoint is undocumented, so every answer outside the known ones is treated
+ * as the endpoint having changed.
+ */
+function imageUploadError(error: any): GitHubApiError {
+  // Octokit reports a request that never got an HTTP response as status 500
+  // without a response, the same as a real 500 apart from that.
+  if (!error?.response) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return new GitHubApiError(
+      `Could not reach GitHub's image upload endpoint (${reason}). ${IMAGE_UPLOAD_FALLBACK}`,
+      undefined,
+      error,
+    );
+  }
+
+  const status: number = error.status;
+  const detail = githubErrorDetail(error);
+  if (status === 404) {
+    // A token whose account has no write access to the repository gets 404
+    // rather than 403, whatever its scopes. That is indistinguishable from the
+    // endpoint being gone.
+    return new GitHubApiError(
+      "GitHub answered the image upload with 404. Either the token may not upload or the " +
+        `undocumented upload endpoint no longer exists. ${IMAGE_UPLOAD_TOKENS} ${IMAGE_UPLOAD_FALLBACK}`,
+      status,
+      error,
+    );
+  }
+  // A fine-grained token without Pull requests: write gets this.
+  if (status === 403) {
+    return new GitHubApiError(
+      `GitHub refused the image upload (${status}${detail}). The token may not upload. ` +
+        `${IMAGE_UPLOAD_TOKENS} ${IMAGE_UPLOAD_FALLBACK}`,
+      status,
+      error,
+    );
+  }
+  if (status === 422) {
+    return new GitHubApiError(
+      `GitHub rejected the image (${status}${detail}). ${IMAGE_UPLOAD_FALLBACK}`,
+      status,
+      error,
+    );
+  }
+  if (status === 429) {
+    const retryAfter: string | undefined = error.response.headers?.["retry-after"];
+    const wait = retryAfter
+      ? `Retry after ${retryAfter}${/^\d+$/.test(retryAfter) ? " seconds" : ""}`
+      : "Wait before retrying";
+    return new GitHubApiError(
+      `Image upload rate limited. ${wait}, or describe the issue in text instead.`,
+      status,
+      error,
+    );
+  }
+  if (status >= 500) {
+    return new GitHubApiError(
+      `GitHub failed to process the image upload (${status}${detail}). ` +
+        "Retry later, or describe the issue in text instead.",
+      status,
+      error,
+    );
+  }
+  return new GitHubApiError(
+    `GitHub refused the image upload (${status}${detail}). The undocumented upload endpoint ` +
+      `may have changed. ${IMAGE_UPLOAD_FALLBACK}`,
+    status,
+    error,
+  );
+}
+
+/**
+ * The asset URL from an upload response, or null when the response does not
+ * look like one. Anything else would end up as a broken image in a comment.
+ */
+function uploadedAssetUrl(data: any): string | null {
+  const raw = data?.url;
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    const isGitHubHost =
+      url.hostname === "github.com" || url.hostname.endsWith(".githubusercontent.com");
+    return url.protocol === "https:" && isGitHubHost && url.pathname.length > 1 ? raw : null;
+  } catch {
+    return null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Output types
@@ -334,6 +526,8 @@ export class GitHubReviewClient {
   private readonly allowSubmit: SubmitAction[];
   private readonly submitBody: string | null;
   private readonly allowResolve: boolean;
+  private readonly imageUploadDir: ImageDirectory | null;
+  private readonly imageUploadLimiter = new RateLimiter(IMAGE_UPLOAD_LIMITS);
   private readonly scope: PullRequestInput | null;
 
   constructor(token: string, options: GitHubReviewClientOptions = {}) {
@@ -344,6 +538,11 @@ export class GitHubReviewClient {
     this.allowSubmit = options.allowSubmit ?? [];
     this.submitBody = options.submitBody ?? null;
     this.allowResolve = options.allowResolve ?? false;
+    // Opened once, so replacing the directory later is not followed (see
+    // `openImageDirectory`).
+    this.imageUploadDir = options.imageUploadDir
+      ? openImageDirectory(options.imageUploadDir)
+      : null;
     this.scope = options.scope ?? null;
   }
 
@@ -355,6 +554,11 @@ export class GitHubReviewClient {
   /** Whether resolving the authenticated user's own threads is enabled. */
   get resolveEnabled(): boolean {
     return this.allowResolve;
+  }
+
+  /** The directory images are uploaded from, or null when uploads are disabled. */
+  get imageUploadDirectory(): string | null {
+    return this.imageUploadDir?.path ?? null;
   }
 
   /** The PR this client is pinned to, or null when unscoped. */
@@ -1379,6 +1583,132 @@ export class GitHubReviewClient {
         error,
       );
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9. Upload an image for use in review comments (opt-in, experimental)
+  // -------------------------------------------------------------------------
+
+  // The upload is immediate and cannot be undone. It only returns a URL, the
+  // image shows up wherever the caller puts that URL. Nothing else depends on
+  // the undocumented endpoint, so when it fails only this call fails.
+  async uploadImage(input: UploadImageInput): Promise<UploadedImage> {
+    let signal: AbortSignal | undefined;
+    try {
+      if (!this.imageUploadDir) {
+        throw new GitHubApiError("Uploading images is not allowed.");
+      }
+      this.assertInScope(input);
+
+      // Local checks first, so a refused file never causes a request.
+      const image = await readImageFile(this.imageUploadDir, input.file);
+
+      // Every call that gets this far counts, failed uploads included, so an
+      // agent retrying against a broken endpoint is held back as well.
+      const exceeded = this.imageUploadLimiter.tryAcquire();
+      if (exceeded) {
+        throw new GitHubApiError(
+          `Image upload limit reached (${formatRateLimit(exceeded.limit)}). ` +
+            `The next upload is possible in ${formatWait(exceeded.retryAfterMs)}. ` +
+            "Describe issues in text until then.",
+        );
+      }
+
+      signal = AbortSignal.timeout(IMAGE_UPLOAD_TIMEOUT_MS);
+      const repositoryId = await this.getImageUploadRepositoryId(input, signal);
+      const url = await this.postImageAsset(repositoryId, image, signal);
+
+      const alt = input.alt?.trim() || defaultImageAlt(image.name);
+      return { url, markdown: imageMarkdown(alt, url) };
+    } catch (error) {
+      if (error instanceof GitHubApiError) throw error;
+      // postImageAsset reports its own timeouts, so this one hit the
+      // repository lookup, before any image data was sent.
+      if (signal?.aborted) throw imageUploadTimeoutError(undefined, error);
+      throw new GitHubApiError(
+        `Failed to upload image: ${error instanceof Error ? error.message : String(error)}`,
+        undefined,
+        error,
+      );
+    }
+  }
+
+  /**
+   * REST id of the PR's repository, which uploads are attached to. Refuses
+   * up front when GitHub reports less than the write access the endpoint needs.
+   */
+  private async getImageUploadRepositoryId(
+    input: PullRequestInput,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const result: any = await this.gql(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          databaseId
+          viewerPermission
+          pullRequest(number: $number) { id }
+        }
+      }`,
+      { owner: input.owner, repo: input.repo, number: input.pullNumber, request: { signal } },
+    );
+
+    const repository = result.repository;
+    if (!repository?.pullRequest || !repository.databaseId) {
+      throw new GitHubApiError(
+        `Pull request ${input.owner}/${input.repo}#${input.pullNumber} not found`,
+      );
+    }
+    // Null for GitHub App installation tokens, which the endpoint then judges.
+    // This is the user's role, not what a fine-grained token grants, so a
+    // fine-grained token without Pull requests: write passes here and gets the
+    // endpoint's 403.
+    const permission: string | null = repository.viewerPermission ?? null;
+    if (permission && !IMAGE_UPLOAD_PERMISSIONS.includes(permission)) {
+      throw new GitHubApiError(
+        `Uploading images needs write access to ${input.owner}/${input.repo} ` +
+          `(current permission: ${permission}). ${IMAGE_UPLOAD_FALLBACK}`,
+      );
+    }
+    return repository.databaseId;
+  }
+
+  private async postImageAsset(
+    repositoryId: number,
+    image: ImageFile,
+    signal: AbortSignal,
+  ): Promise<string> {
+    let response: any;
+    try {
+      response = await this.octokit.request(
+        `POST ${IMAGE_UPLOAD_URL}{?name,content_type,repository_id}`,
+        {
+          name: image.name,
+          content_type: image.contentType,
+          repository_id: repositoryId,
+          data: image.data,
+          headers: {
+            "content-type": "application/octet-stream",
+            accept: "application/vnd.github+json",
+          },
+          request: { signal },
+        },
+      );
+    } catch (error) {
+      if (signal.aborted) throw imageUploadTimeoutError(image, error);
+      throw imageUploadError(error);
+    }
+    // Octokit swallows an abort while reading the body and hands back what
+    // it got so far.
+    if (signal.aborted) throw imageUploadTimeoutError(image, undefined);
+
+    const url = uploadedAssetUrl(response?.data);
+    if (!url) {
+      throw new GitHubApiError(
+        `GitHub's image upload endpoint answered without an asset URL (status ${response?.status}). ` +
+          `The undocumented endpoint may have changed. ${IMAGE_UPLOAD_FALLBACK}`,
+      );
+    }
+    return url;
   }
 
   // -------------------------------------------------------------------------

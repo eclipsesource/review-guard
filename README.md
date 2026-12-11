@@ -16,7 +16,7 @@ The server supports two modes of use:
 
 ### Pending mode (default)
 
-The agent reads PR discussion context and builds a **pending (draft) review**. Nothing it writes is visible to anyone else until a human opens the PR, inspects the draft comments, and submits the review themselves. Submission is structurally unreachable: the `submit` tool is not even registered, and the underlying client refuses every submit action.
+The agent reads PR discussion context and builds a **pending (draft) review**. Nothing it writes is visible to anyone else until a human opens the PR, inspects the draft comments, and submits the review themselves. The one exception is an image uploaded with the opt-in [image upload](#image-upload-experimental-opt-in), which is reachable by its URL right away. Submission is structurally unreachable: the `submit` tool is not even registered, and the underlying client refuses every submit action.
 
 Use this when an agent assists a human reviewer, for example in IDE setups (Claude Code, Codex, Theia) where the agent drafts inline comments and the human stays the reviewer of record.
 
@@ -66,16 +66,17 @@ npm link          # creates a global symlink to the binary
 
 ## Tools
 
-| Tool                      | Availability      | Description                                                                                                                                                                      |
-| ------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_pr_review_context`   | always            | Get PR author/message, submitted review summaries, inline review threads with resolved state, reactions and permalinks, and general PR comments                                  |
-| `list_pending_review`     | always            | List the authenticated user's pending draft review, including all current pending review comments and their permalinks                                                           |
-| `add_review_comments`     | always            | Add one or more comments to the authenticated user's pending review, creating the pending review if needed                                                                       |
-| `reply_to_review_threads` | always            | Reply to existing review threads, whoever started them, as part of the authenticated user's pending review. The replies show up in their threads once the review is submitted    |
-| `modify_review_comment`   | always            | Update or delete one comment or reply from the authenticated user's pending review                                                                                               |
-| `delete_pending_review`   | always            | Delete the authenticated user's pending review and all its comments                                                                                                              |
-| `submit`                  | `--allow-submit`  | Submit the pending review as a real, posted review. The `action` is limited to the allowed set and the review summary always starts with the fixed, server-configured disclaimer |
-| `resolve_review_thread`   | `--allow-resolve` | Resolve one of the authenticated user's **own** review threads (e.g. a prior finding the latest push fixed). Refuses threads started by anyone else                              |
+| Tool                      | Availability           | Description                                                                                                                                                                      |
+| ------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_pr_review_context`   | always                 | Get PR author/message, submitted review summaries, inline review threads with resolved state, reactions and permalinks, and general PR comments                                  |
+| `list_pending_review`     | always                 | List the authenticated user's pending draft review, including all current pending review comments and their permalinks                                                           |
+| `add_review_comments`     | always                 | Add one or more comments to the authenticated user's pending review, creating the pending review if needed                                                                       |
+| `reply_to_review_threads` | always                 | Reply to existing review threads, whoever started them, as part of the authenticated user's pending review. The replies show up in their threads once the review is submitted    |
+| `modify_review_comment`   | always                 | Update or delete one comment or reply from the authenticated user's pending review                                                                                               |
+| `delete_pending_review`   | always                 | Delete the authenticated user's pending review and all its comments                                                                                                              |
+| `submit`                  | `--allow-submit`       | Submit the pending review as a real, posted review. The `action` is limited to the allowed set and the review summary always starts with the fixed, server-configured disclaimer |
+| `resolve_review_thread`   | `--allow-resolve`      | Resolve one of the authenticated user's **own** review threads (e.g. a prior finding the latest push fixed). Refuses threads started by anyone else                              |
+| `upload_image`            | `--allow-image-upload` | Experimental. Upload an image by its file name in the configured directory, e.g. a screenshot of a UI issue, and return Markdown that embeds it in a comment, reply or summary   |
 
 ## Submit mode flags
 
@@ -112,6 +113,64 @@ known PR (typically together with submit mode), so a prompt-injected agent
 cannot post to or resolve threads on unrelated PRs. Both flags are required
 together. Omitting them leaves the server unscoped (the caller supplies the PR
 per call).
+
+## Image upload (experimental, opt-in)
+
+> [!WARNING]
+> GitHub has no official API for images in comments. `upload_image` uses the
+> undocumented endpoint behind drag and drop in the web UI, which the GitHub CLI
+> also uses for `--attach` since v2.99. It may change or disappear without notice.
+
+Start the server with `--allow-image-upload <dir>` to let the agent attach
+images, for example screenshots of UI issues:
+
+```bash
+review-guard-mcp --stdio --allow-image-upload ~/review-screenshots
+```
+
+The path must be absolute or start with `~`. The server expands `~` itself,
+since MCP client configs pass arguments without a shell.
+
+The agent passes the file name of an image in the directory, e.g.
+`login-error.png`, and gets back the image `url` and ready-made `markdown`
+(`![alt](url)`) for a comment, reply or submit summary.
+
+- Only regular files directly in the directory are read. Paths,
+  subdirectories, symlinks and files with more than one hard link are refused,
+  so a screenshot saved elsewhere has to be copied in first.
+- Use a directory that holds nothing but images meant for upload, typically the
+  one the agent's screenshot tool writes to.
+- Outside Linux or without `/proc`, the agent must not be able to move,
+  rename or replace the directory itself. The server cannot ensure this there,
+  so keep the directory's parent out of the agent's reach, for example by
+  mounting the directory itself into the agent's container, not a parent of
+  it. On Linux the server holds the directory open from startup, so replacing
+  it stops uploads until a restart, even when a tool just deletes and
+  recreates it. See [Security considerations](#security-considerations).
+- Only PNG, JPEG, GIF and WebP files up to 10 MB are accepted, and their
+  content must match the extension.
+- Uploading needs write access to the repository, as it does
+  [for the GitHub CLI](https://blog.github.com/changelog/2026-09-01-github-cli-media-in-issues-pull-requests-and-comments/).
+  Images cannot be uploaded in PRs where you only have read access, for
+  example in other organizations. Tokens from `gh auth login` and classic
+  personal access tokens work. A fine-grained token also needs Pull requests:
+  write. The server checks your role before uploading but cannot see a
+  fine-grained token's permissions, so a token without Pull requests: write
+  gets a 403 error from the endpoint. The endpoint refuses GitHub App and
+  Actions tokens.
+- Uploads are immediate and permanent. Deleting the comment or the pending
+  review does not remove the image. It is linked nowhere until a comment with
+  it is submitted, but anyone with its URL and read access to the repository
+  can open it. On a public repository that is anyone.
+- At most 5 uploads per minute and 20 per hour, per server process. Every
+  call that reaches GitHub counts, failed ones included, so a looping agent is
+  held back. Calls refused locally, for example for a missing file, do not
+  count. Restart the server to reset the limits.
+- All requests of one upload share a 30 second deadline. When the endpoint
+  fails, does not answer, or answers unexpectedly, only that tool call fails,
+  with an error that tells the agent to describe the issue in text instead.
+  After a timeout on an image of 1 MB or more the agent may retry once with a
+  smaller image, since a slow connection could be the cause.
 
 ## MCP Client Configuration
 
@@ -234,6 +293,22 @@ A [fine-grained personal access token](https://github.com/settings/tokens?type=b
   Unspecified bind addresses (`0.0.0.0`, `::`) are refused at startup.
 - **Prefer a fine-grained token** scoped to only the repositories under review,
   and add `--repo`/`--pr` scoping for automated setups.
+- **`--allow-image-upload` reads local files.** The agent can upload any image
+  in the configured directory to GitHub, so keep other files out of it. The
+  server opens files by name without following symlinks, refuses files with
+  more than one hard link, and checks the opened file again, so neither a
+  symlink nor a hard link the agent places in the directory reaches a file
+  elsewhere. On Linux the server holds the directory open from startup and
+  looks files up through `/proc/self/fd`, so even an agent that can replace
+  the directory itself only reaches the directory the server opened. Other
+  platforms offer no such lookup to Node, and neither does Linux without
+  `/proc`, for example in a minimal container, which the server warns about
+  at startup. There, an agent that can replace the directory, which needs
+  write access to its parent, can swap it for a symlink during a call to learn
+  whether files elsewhere exist or to upload them. The server narrows this
+  race but cannot close it. This is a known limitation, so there keep the
+  parent out of the agent's reach, for example by mounting the directory
+  itself into its container.
 
 Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
@@ -250,6 +325,7 @@ The `src/github.ts` module is the only file that talks to GitHub. By default it 
 7. **PR scoping.** When started with `--repo`/`--pr`, every operation targeting a different PR or repository is refused inside the client, independent of the tool schemas.
 8. **Auditable.** Grep `src/github.ts` for `submitPullRequestReview`, `dismiss`, `APPROVE`, `REQUEST_CHANGES`. The mutation and events appear only inside `submitReview`. The gates are covered by unit tests in `test/github.test.ts`.
 9. **Post-mutation tripwire (defense in depth).** After creating a review or a thread reply, the response state is verified to be `PENDING`, and a reply must sit in the pending review it named. Unlike the gates above this detects rather than prevents: on a violation the tool call fails with an MCP error that tells the agent to stop and alert the human, because many MCP clients do not show tool errors to the user on their own.
+10. **Image upload is opt-in and confined.** `uploadImage` runs only with `--allow-image-upload` and reads only regular files named by their bare file name in the configured directory, never following a symlink and refusing files with more than one hard link, with a PNG, JPEG, GIF or WebP extension, a matching file signature, and at most 10 MB. The directory is opened once at startup, on Linux files are looked up through that descriptor, and the opened file is checked again to be that directory entry. Outside Linux or without `/proc` this assumes the agent cannot replace the directory itself. These checks and the PR scope pass before any request is made. Uploads are limited to 5 per minute and 20 per hour.
 
 ## Development
 
@@ -270,17 +346,20 @@ npm run test:integration         # manual suite against a real repo (see CONTRIB
 
 ```
 src/
-├── index.ts     # Entry point: token resolution, mode dispatch (--stdio / HTTP)
-├── args.ts      # CLI parsing: every flag in one place, unknown flags abort startup
-├── server.ts    # MCP server factory with tool schemas (shared by both transports)
-├── stdio.ts     # Stdio transport (for IDE-managed lifetime)
-├── http.ts      # HTTP transport (node:http, Streamable HTTP)
-└── github.ts    # Safety boundary: GraphQL mutations + REST reads
-test/            # vitest suite: CLI parsing, safety gates, tool registration
+├── index.ts      # Entry point: token resolution, mode dispatch (--stdio / HTTP)
+├── args.ts       # CLI parsing: every flag in one place, unknown flags abort startup
+├── server.ts     # MCP server factory with tool schemas (shared by both transports)
+├── stdio.ts      # Stdio transport (for IDE-managed lifetime)
+├── http.ts       # HTTP transport (node:http, Streamable HTTP)
+├── github.ts     # Safety boundary: GraphQL mutations + REST reads
+├── images.ts     # Image upload: directory confinement and file checks
+└── rate-limit.ts # Sliding window limiter for image uploads
+test/             # vitest suite: CLI parsing, safety gates, tool registration
 ```
 
 - **GraphQL** for resolved review-thread context and mutations (`addPullRequestReview`, `addPullRequestReviewThread`, `addPullRequestReviewThreadReply`, `updatePullRequestReviewComment`, `deletePullRequestReviewComment`, `deletePullRequestReview`, and, behind their opt-in gates, `submitPullRequestReview` and `resolveReviewThread`).
 - **REST** for well-paginated PR review summaries and general PR conversation comments.
+- **`uploads.github.com/user-attachments/assets`**, undocumented, for `upload_image` behind its opt-in gate.
 - HTTP mode binds to `127.0.0.1` only (or the specific address given with `--host`).
 
 ## Contributing

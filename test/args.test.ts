@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { CliUsageError, parseCliOptions } from "../src/args.js";
 
 describe("parseCliOptions", () => {
@@ -10,6 +13,7 @@ describe("parseCliOptions", () => {
       allowSubmit: [],
       submitBody: undefined,
       allowResolve: false,
+      imageUploadDir: undefined,
       scope: undefined,
     });
   });
@@ -59,6 +63,100 @@ describe("parseCliOptions", () => {
     it.each(["abc", "-1", "70000"])("rejects invalid port %s", (port) => {
       expect(() => parseCliOptions(["--port", port])).toThrow(/Invalid port/);
     });
+  });
+
+  describe("--allow-image-upload", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "review-guard-args-"));
+    afterAll(() => rmSync(dir, { recursive: true, force: true }));
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("parses an absolute directory", () => {
+      expect(parseCliOptions(["--allow-image-upload", dir]).imageUploadDir).toBe(dir);
+      expect(parseCliOptions([`--allow-image-upload=${dir}/`]).imageUploadDir).toBe(dir);
+    });
+
+    // MCP client configs are JSON, so no shell expands ~ before the server sees it.
+    it("expands a leading ~ to the home directory", () => {
+      vi.stubEnv("HOME", dir);
+      vi.stubEnv("USERPROFILE", dir);
+      mkdirSync(path.join(dir, "shots"), { recursive: true });
+      expect(parseCliOptions(["--allow-image-upload", "~"]).imageUploadDir).toBe(dir);
+      expect(parseCliOptions(["--allow-image-upload", "~/shots"]).imageUploadDir).toBe(
+        path.join(dir, "shots"),
+      );
+    });
+
+    it.each(["shots", "./shots", "../shots", "~user/shots"])(
+      "rejects the relative path %s",
+      (value) => {
+        expect(() => parseCliOptions(["--allow-image-upload", value])).toThrow(
+          `--allow-image-upload needs an absolute path or one starting with ~, not ${value}.`,
+        );
+      },
+    );
+
+    it("rejects an empty value", () => {
+      expect(() => parseCliOptions(["--allow-image-upload="])).toThrow(/needs the directory/);
+    });
+
+    it("rejects a missing directory", () => {
+      expect(() => parseCliOptions(["--allow-image-upload", path.join(dir, "missing")])).toThrow(
+        /is not a directory/,
+      );
+    });
+
+    it("rejects a file", () => {
+      const file = path.join(dir, "file.png");
+      writeFileSync(file, "x");
+      expect(() => parseCliOptions(["--allow-image-upload", file])).toThrow(/is not a directory/);
+    });
+
+    // Root ignores the permissions, and Windows has no such mode bits.
+    describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+      "with restricted permissions",
+      () => {
+        const locked = path.join(dir, "locked");
+        const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+        afterEach(() => {
+          Object.defineProperty(process, "platform", platform);
+          chmodSync(locked, 0o700);
+          rmSync(locked, { recursive: true });
+        });
+
+        const lock = (mode: number, child = "") => {
+          const target = path.join(locked, child);
+          mkdirSync(target, { recursive: true });
+          chmodSync(locked, mode);
+          return target;
+        };
+        const onPlatform = (value: NodeJS.Platform) =>
+          Object.defineProperty(process, "platform", { ...platform, value });
+
+        it("rejects a directory under one it cannot access as a usage error", () => {
+          const target = lock(0o000, "shots");
+          const parse = () => parseCliOptions(["--allow-image-upload", target]);
+          expect(parse).toThrow(CliUsageError);
+          expect(parse).toThrow(`--allow-image-upload: cannot access ${target} (EACCES).`);
+        });
+
+        // Only Linux holds the directory open, which needs read access.
+        it("rejects a directory it cannot read on Linux", () => {
+          onPlatform("linux");
+          const target = lock(0o100);
+          expect(() => parseCliOptions(["--allow-image-upload", target])).toThrow(
+            `--allow-image-upload: cannot access ${target} (EACCES).`,
+          );
+        });
+
+        it("accepts a directory it can only search outside Linux", () => {
+          onPlatform("darwin");
+          const target = lock(0o100);
+          expect(parseCliOptions(["--allow-image-upload", target]).imageUploadDir).toBe(target);
+        });
+      },
+    );
   });
 
   describe("--host", () => {

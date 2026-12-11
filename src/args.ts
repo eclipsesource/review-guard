@@ -8,6 +8,9 @@
  * restricted server.
  */
 
+import { accessSync, constants, statSync, type Stats } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 import type { PullRequestInput, SubmitAction } from "./github.js";
 
 export interface CliOptions {
@@ -23,6 +26,8 @@ export interface CliOptions {
   submitBody?: string;
   /** Enable resolving the authenticated user's own review threads. */
   allowResolve: boolean;
+  /** Absolute directory images may be uploaded from. Unset disables uploads. */
+  imageUploadDir?: string;
   /** Pin the server to a single PR. */
   scope?: PullRequestInput;
 }
@@ -30,6 +35,7 @@ export interface CliOptions {
 const VALUE_FLAGS = new Set([
   "--allow-submit",
   "--submit-body",
+  "--allow-image-upload",
   "--repo",
   "--pr",
   "--port",
@@ -102,6 +108,7 @@ export function parseCliOptions(argv: string[] = process.argv.slice(2)): CliOpti
     allowSubmit,
     submitBody,
     allowResolve: booleans.has("--allow-resolve"),
+    imageUploadDir: parseImageUploadDir(values.get("--allow-image-upload")),
     scope: parseScope(values.get("--repo"), values.get("--pr")),
   };
 }
@@ -123,6 +130,36 @@ function parseAllowSubmit(raw: string | undefined): SubmitAction[] {
     fail(`--allow-submit must list at least one of: ${VALID_SUBMIT_ACTIONS.join(", ")}.`);
   }
   return [...new Set(actions as SubmitAction[])];
+}
+
+function parseImageUploadDir(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (raw.trim() === "") {
+    fail("--allow-image-upload needs the directory images may be uploaded from.");
+  }
+  // MCP client configs pass arguments without a shell, so ~ is expanded here.
+  const expanded = /^~(?=$|[/\\])/.test(raw) ? path.join(homedir(), raw.slice(1)) : raw;
+  // The working directory of a server started by an MCP client is not obvious,
+  // so a relative path could name an unexpected directory.
+  if (!path.isAbsolute(expanded)) {
+    fail(`--allow-image-upload needs an absolute path or one starting with ~, not ${raw}.`);
+  }
+  const dir = path.resolve(expanded);
+  let stats: Stats | undefined;
+  try {
+    stats = statSync(dir, { throwIfNoEntry: false });
+    // The server holds the directory open on Linux, which needs read access.
+    // Elsewhere files are looked up by path, which needs search access only.
+    const access = process.platform === "linux" ? constants.R_OK | constants.X_OK : constants.X_OK;
+    if (stats?.isDirectory()) accessSync(dir, access);
+  } catch (error) {
+    const reason = (error as NodeJS.ErrnoException).code ?? String(error);
+    fail(`--allow-image-upload: cannot access ${dir} (${reason}).`);
+  }
+  if (!stats?.isDirectory()) {
+    fail(`--allow-image-upload: ${dir} is not a directory.`);
+  }
+  return dir;
 }
 
 function parseScope(

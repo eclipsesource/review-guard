@@ -68,10 +68,11 @@ describe("server.json", () => {
   });
 
   // The registry entry is the default install path, so it must not hand out
-  // submit or resolve rights. Those stay an explicit local opt-in.
+  // submit, resolve or image upload rights. Those stay an explicit local opt-in.
   it("does not enable any of the opt-in permissions", () => {
     const args = JSON.stringify(server.packages[0].packageArguments);
     expect(args).not.toContain("--allow-submit");
     expect(args).not.toContain("--allow-resolve");
+    expect(args).not.toContain("--allow-image-upload");
   });
 });
