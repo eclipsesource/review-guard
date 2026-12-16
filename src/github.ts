@@ -80,6 +80,23 @@ function isSamePullRequest(a: PullRequestInput, b: PullRequestInput): boolean {
   );
 }
 
+/**
+ * Whether a GraphQL comment author is the authenticated account, whose login comes from GraphQL
+ * viewer. Logins compare case-insensitively (GitHub treats them so). A bot is <app>[bot] to
+ * viewer but <app> as a comment author, so the missing suffix only matches when the author is a
+ * Bot. A user whose login equals an app's name is never the app.
+ */
+function isAuthenticatedAuthor(
+  author: { login: string; __typename?: string },
+  login: string,
+): boolean {
+  const authorLogin = author.login.toLowerCase();
+  const ownLogin = login.toLowerCase();
+  return (
+    authorLogin === ownLogin || (author.__typename === "Bot" && `${authorLogin}[bot]` === ownLogin)
+  );
+}
+
 /** The PR a GraphQL review thread node belongs to, as selected by the thread lookups. */
 function threadPullRequest(thread: any): PullRequestInput {
   const pr = thread?.pullRequest;
@@ -379,9 +396,11 @@ export class GitHubReviewClient {
 
   private async getLogin(): Promise<string> {
     if (this.authenticatedLogin) return this.authenticatedLogin;
-    const { data } = await this.octokit.users.getAuthenticated();
-    this.authenticatedLogin = data.login;
-    return data.login;
+    // GraphQL viewer, as REST GET /user refuses GitHub App installation tokens such as a
+    // workflow's GITHUB_TOKEN. It names an App <app>[bot], as REST listReviews does.
+    const result = await this.gql<{ viewer: { login: string } }>(`query { viewer { login } }`);
+    this.authenticatedLogin = result.viewer.login;
+    return this.authenticatedLogin;
   }
 
   /**
@@ -1334,7 +1353,7 @@ export class GitHubReviewClient {
                 number
                 repository { name owner { login } }
               }
-              comments(first: 1) { nodes { author { login } } }
+              comments(first: 1) { nodes { author { __typename login } } }
             }
           }
         }`,
@@ -1350,11 +1369,11 @@ export class GitHubReviewClient {
         this.assertInScope(threadPullRequest(thread));
       }
 
-      const author = thread.comments?.nodes?.[0]?.author?.login ?? null;
-      if (!author || author.toLowerCase() !== login.toLowerCase()) {
+      const author = thread.comments?.nodes?.[0]?.author ?? null;
+      if (!author || !isAuthenticatedAuthor(author, login)) {
         throw new GitHubApiError(
           "Refusing to resolve a thread not authored by the authenticated user " +
-            `(thread author: ${author ?? "unknown"}, you: ${login}).`,
+            `(thread author: ${author?.login ?? "unknown"}, you: ${login}).`,
         );
       }
       if (thread.isResolved) {

@@ -23,23 +23,25 @@ function makeClient(
 }
 
 interface OctokitStub {
-  users: { getAuthenticated: Mock };
   pulls: { listReviews: Mock };
   issues: { listComments: Mock };
 }
 
-function makeOctokitStub(login = "bot", reviews: unknown[] = []): OctokitStub {
+function makeOctokitStub(reviews: unknown[] = []): OctokitStub {
   return {
-    users: { getAuthenticated: vi.fn().mockResolvedValue({ data: { login } }) },
     pulls: { listReviews: vi.fn().mockResolvedValue({ data: reviews }) },
     issues: { listComments: vi.fn().mockResolvedValue({ data: [] }) },
   };
 }
 
-/** gql mock that dispatches on a substring of the query/mutation text. */
+/**
+ * gql mock that dispatches on a substring of the query/mutation text. The authenticated login is
+ * "bot" unless a route overrides "viewer { login }".
+ */
 function gqlBySubstring(routes: Record<string, unknown>): GqlMock {
+  const withViewer = { "viewer { login }": { viewer: { login: "bot" } }, ...routes };
   return vi.fn((query: string, vars?: unknown) => {
-    for (const [needle, result] of Object.entries(routes)) {
+    for (const [needle, result] of Object.entries(withViewer)) {
       if (query.includes(needle)) {
         return Promise.resolve(
           typeof result === "function" ? (result as (vars: unknown) => unknown)(vars) : result,
@@ -84,7 +86,7 @@ describe("submitReview safety gate", () => {
         },
       },
     });
-    const octokit = makeOctokitStub("bot", [PENDING_REVIEW_REST]);
+    const octokit = makeOctokitStub([PENDING_REVIEW_REST]);
     return makeClient(options, { gql, octokit });
   }
 
@@ -143,7 +145,7 @@ describe("submitReview safety gate", () => {
     });
     const { client } = makeClient(
       { allowSubmit: ["comment"], submitBody: "PREFIX" },
-      { gql, octokit: makeOctokitStub("bot", []) },
+      { gql, octokit: makeOctokitStub([]) },
     );
     const result = await client.submitReview({ ...PR, action: "comment" });
     expect(result.id).toBe("REV_NEW");
@@ -256,10 +258,7 @@ describe("permalinks", () => {
         },
       },
     });
-    const { client } = makeClient(
-      {},
-      { gql, octokit: makeOctokitStub("bot", [PENDING_REVIEW_REST]) },
-    );
+    const { client } = makeClient({}, { gql, octokit: makeOctokitStub([PENDING_REVIEW_REST]) });
 
     const review = await client.listPendingReview(PR);
     expect(review?.comments.map((comment) => comment.url)).toEqual([DISCUSSION_URL]);
@@ -270,7 +269,7 @@ describe("permalinks", () => {
   it("exposes review summary and conversation comment permalinks as url", async () => {
     const REVIEW_URL = "https://github.com/octo/hello/pull/1#pullrequestreview-10";
     const PR_COMMENT_URL = "https://github.com/octo/hello/pull/1#issuecomment-20";
-    const octokit = makeOctokitStub("bot", [
+    const octokit = makeOctokitStub([
       {
         state: "COMMENTED",
         node_id: "REV_1",
@@ -325,10 +324,7 @@ describe("deletePendingReview", () => {
         deletePullRequestReview: { pullRequestReview: { id: "REV_1", state: "PENDING" } },
       },
     });
-    const { client } = makeClient(
-      {},
-      { gql, octokit: makeOctokitStub("bot", [PENDING_REVIEW_REST]) },
-    );
+    const { client } = makeClient({}, { gql, octokit: makeOctokitStub([PENDING_REVIEW_REST]) });
     await expect(client.deletePendingReview(PR)).resolves.toEqual({ id: "REV_1", deleted: true });
   });
 });
@@ -400,7 +396,7 @@ function replySetup(
       },
     }),
   });
-  const octokit = makeOctokitStub("bot", options.reviews ?? [PENDING_REVIEW_REST]);
+  const octokit = makeOctokitStub(options.reviews ?? [PENDING_REVIEW_REST]);
   return makeClient(options.clientOptions ?? {}, { gql, octokit });
 }
 
@@ -534,7 +530,7 @@ describe("replyToReviewThreads", () => {
     expect(review?.comments.map((comment) => comment.replyTo)).toEqual([null, "C_ROOT"]);
     // The mapper falls back to null, which reads as "starts a thread", so a
     // dropped selection would mislabel every reply.
-    expect(gql.mock.calls[0][0]).toContain("replyTo { id }");
+    expect(gql.mock.calls.some(([query]) => query.includes("replyTo { id }"))).toBe(true);
   });
 
   it("requires at least one reply", async () => {
@@ -622,7 +618,7 @@ describe("PR scoping", () => {
   });
 
   it("matches owner and repo case-insensitively", async () => {
-    const { client } = makeClient(scoped);
+    const { client } = makeClient(scoped, { gql: gqlBySubstring({}) });
     await expect(
       client.listPendingReview({ owner: "Octo", repo: "HELLO", pullNumber: 1 }),
     ).resolves.toBeNull();
@@ -655,7 +651,7 @@ describe("resolveReviewThread safety gate", () => {
     await expect(client.resolveReviewThread("T_1")).rejects.toThrow(
       /not authored by the authenticated user/,
     );
-    expect(gql).toHaveBeenCalledTimes(1); // lookup only, no mutation
+    expect(gql).toHaveBeenCalledTimes(2); // login and lookup only, no mutation
   });
 
   it("resolves the authenticated user's own thread", async () => {
@@ -672,6 +668,44 @@ describe("resolveReviewThread safety gate", () => {
     });
   });
 
+  it("resolves an App's own thread with an installation token", async () => {
+    // GraphQL viewer names the bot with its [bot] suffix, a GraphQL comment author without.
+    const gql = gqlBySubstring({
+      "viewer { login }": { viewer: { login: "github-actions[bot]" } },
+      "node(id: $threadId)": {
+        node: threadNode({
+          comments: { nodes: [{ author: { __typename: "Bot", login: "github-actions" } }] },
+        }),
+      },
+      "resolveReviewThread(input": {
+        resolveReviewThread: { thread: { id: "T_1", isResolved: true } },
+      },
+    });
+    const { client } = makeClient({ allowResolve: true }, { gql });
+    await expect(client.resolveReviewThread("T_1")).resolves.toEqual({
+      id: "T_1",
+      isResolved: true,
+    });
+  });
+
+  it("refuses an App's resolve of a thread by a user named like the App", async () => {
+    const gql = gqlBySubstring({
+      "viewer { login }": { viewer: { login: "github-actions[bot]" } },
+      "node(id: $threadId)": {
+        node: threadNode({
+          comments: { nodes: [{ author: { __typename: "User", login: "github-actions" } }] },
+        }),
+      },
+    });
+    const { client } = makeClient({ allowResolve: true }, { gql });
+    await expect(client.resolveReviewThread("T_1")).rejects.toThrow(
+      /not authored by the authenticated user/,
+    );
+    expect(gql.mock.calls.some(([query]) => query.includes("resolveReviewThread(input"))).toBe(
+      false,
+    );
+  });
+
   it("is a no-op for an already resolved own thread", async () => {
     const gql = gqlBySubstring({
       "node(id: $threadId)": { node: threadNode({ isResolved: true }) },
@@ -681,7 +715,7 @@ describe("resolveReviewThread safety gate", () => {
       id: "T_1",
       isResolved: true,
     });
-    expect(gql).toHaveBeenCalledTimes(1);
+    expect(gql).toHaveBeenCalledTimes(2); // login and lookup only, no mutation
   });
 
   it("refuses threads on a different PR when scoped", async () => {

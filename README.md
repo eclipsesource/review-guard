@@ -220,6 +220,8 @@ The full resolution order is:
 
 A [fine-grained personal access token](https://github.com/settings/tokens?type=beta) scoped to the repositories you review is recommended.
 
+In a GitHub Actions workflow, the workflow's `GITHUB_TOKEN` works too (with `pull-requests: write`), and the reviews are posted as `github-actions[bot]`. Such a token cannot resolve review threads, so leave `--allow-resolve` off.
+
 ## Security considerations
 
 - **The agent never sees the token.** The server holds it and only exposes the
